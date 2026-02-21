@@ -235,8 +235,10 @@ where
 #[cfg(test)]
 mod tests {
     extern crate std;
-    use std::string::ToString;
 
+    use core::ops::{Deref, DerefMut};
+    use std::string::ToString;
+    use reed_solomon::{Decoder, Encoder};
     use super::*;
     use serde::{Deserialize, Serialize};
 
@@ -700,5 +702,51 @@ mod tests {
         let result_err: Result<u32, u32> =
             deserialize(&mut buf, len).expect("deserialize failed");
         assert_eq!(result_err, original_err);
+    }
+
+    #[test]
+    fn test_ecc() {
+        let original_bytes = b"Hello World!";
+        let original_str = std::str::from_utf8(original_bytes).unwrap();
+        std::println!("original bytes:          {:?}", original_bytes);
+        std::println!("original str:            {:?}", original_str);
+        std::println!("encoding...");
+
+        // Length of error correction code
+        // Reed-Solomon can correct up to ecc_len/2 errors, so 8 ecc bytes allows for 4 byte errors
+        let ecc_len = 8;
+
+        // Create encoder and decoder with
+        let enc = Encoder::new(ecc_len);
+        let dec = Decoder::new(ecc_len);
+
+        // Encode data
+        let mut encoded_buffer = enc.encode(&original_bytes[..]);
+        let encoded_bytes = encoded_buffer.deref_mut().deref_mut();
+        std::println!("encoded bytes:           {:?}", encoded_bytes);
+        std::println!("transmitting...");
+
+        // Simulate some transmission errors
+        let mut received_bytes = encoded_bytes;
+        for i in 0..4 {
+            received_bytes[i] = 0x0;
+        }
+        let received_str = std::str::from_utf8(&received_bytes[..original_bytes.len()]).unwrap_or("<invalid UTF-8>");
+        std::println!("received bytes:          {:?}", received_bytes);
+        std::println!("received str:            {:?}", received_str);
+        std::println!("recovering...");
+
+        // Try to recover data
+        let recovered_buffer = dec.correct(&mut received_bytes, None).unwrap();
+        let recovered_bytes = recovered_buffer.deref().deref();
+        std::println!("recovered bytes:         {:?}", recovered_bytes);
+
+        let decoded_bytes = recovered_buffer.data();
+        let decoded_str = std::str::from_utf8(decoded_bytes).unwrap();
+        std::println!("decoded bytes:           {:?}", decoded_bytes);
+        std::println!("decoded str:             {:?}", decoded_str);
+
+        assert_eq!(decoded_bytes, original_bytes);
+        std::println!("ECC recovery successful, original data matches decoded data.");
     }
 }
