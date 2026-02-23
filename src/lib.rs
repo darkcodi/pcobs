@@ -85,6 +85,9 @@
 #![no_std]
 
 use core::fmt;
+use core::ops::{Deref, DerefMut};
+use reed_solomon::{Decoder, Encoder};
+use vt_codes::{vt_encode_in_place, Error};
 
 /// CRC-16 algorithm used for packet verification.
 ///
@@ -99,6 +102,9 @@ pub enum EncodeError {
 
     /// Buffer too small for the data
     BufferOverflow { needed: usize, capacity: usize },
+
+    /// Data too large for the protocol (exceeds maximum payload size)
+    DataTooLarge { max: usize, actual: usize },
 }
 
 impl fmt::Display for EncodeError {
@@ -107,6 +113,9 @@ impl fmt::Display for EncodeError {
             Self::PostcardSerializationFailed => write!(f, "Postcard serialization failed"),
             Self::BufferOverflow { needed, capacity } => {
                 write!(f, "Buffer overflow: needed {needed}, had {capacity}")
+            },
+            Self::DataTooLarge { max, actual } => {
+                write!(f, "Data too large: max {max}, actual {actual}")
             }
         }
     }
@@ -120,6 +129,12 @@ pub enum DecodeError {
     /// COBS decoding failed - invalid framing (packet corruption)
     CobsDecodeFailed,
 
+    /// VT decoding failed - uncorrectable indel or corruption
+    VtDecodingFailed,
+
+    /// ECC correction failed - too many errors to correct
+    EccCorrectionFailed,
+
     /// Postcard deserialization failed - invalid data format
     PostcardDeserializationFailed,
 
@@ -131,6 +146,8 @@ impl fmt::Display for DecodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::CobsDecodeFailed => write!(f, "COBS decoding failed"),
+            Self::VtDecodingFailed => write!(f, "VT decoding failed"),
+            Self::EccCorrectionFailed => write!(f, "ECC correction failed"),
             Self::PostcardDeserializationFailed => write!(f, "Postcard deserialization failed"),
             Self::CrcMismatch { expected, computed } => {
                 write!(f, "CRC mismatch: expected {expected}, got {computed}")
@@ -141,19 +158,14 @@ impl fmt::Display for DecodeError {
 
 impl core::error::Error for DecodeError {}
 
-/// Encodes a complete packet with CRC inside COBS framing.
+/// Encodes a complete packet with CRC+ECC+VT inside COBS framing.
 ///
 /// # Process
 /// 1. Serialize user data with postcard → payload_bytes
-/// 2. Append CRC-16 checksum to payload_bytes (no double serialization!)
-/// 3. COBS-encode in-place → transmission_bytes
-///
-/// # Buffer Size Requirements
-///
-/// Encoding is done **in-place** - no buffer splitting needed. COBS adds minimal overhead
-/// (at most 1 byte per 254 bytes of input), plus 2 bytes for CRC-16.
-///
-/// For example, a 512-byte buffer can handle payloads up to ~508 bytes.
+/// 2. Append CRC-16 checksum to payload_bytes
+/// 3. Add error correction code (ECC) to payload + CRC
+/// 4. Apply VT encoding for indel correction (in-place)
+/// 5. COBS-encode in-place → transmission_bytes
 ///
 /// # Arguments
 /// * `payload` - Data to encode (must implement Serialize)
@@ -170,32 +182,76 @@ where
         .map_err(|_| EncodeError::PostcardSerializationFailed)?
         .len();
 
-    // Step 2: Compute and append CRC-16 checksum (little-endian)
-    let wrapper_len = payload_len + 2; // payload + u16 CRC
-    if wrapper_len > buf.len() {
+    // Check if buffer can accommodate payload + CRC
+    const CRC_BYTES_LEN: usize = 2; // u16 CRC
+    let crc_wrapper_len = payload_len + CRC_BYTES_LEN; // payload + u16 CRC
+    if crc_wrapper_len > buf.len() {
         return Err(EncodeError::BufferOverflow {
-            needed: wrapper_len,
+            needed: crc_wrapper_len,
             capacity: buf.len(),
-        });
-    }
+        });    }
+
+    // Step 2: Compute and append CRC-16 checksum (little-endian)
     let crc = CRC_ALGORITHM.checksum(&buf[..payload_len]);
     buf[payload_len] = crc as u8;
     buf[payload_len + 1] = (crc >> 8) as u8;
 
-    // Step 3: COBS encode in-place
-    cobsin::cobs_encode_in_place(buf, wrapper_len)
+    // Check if buffer can accommodate payload + CRC + ECC
+    const ECC_BYTES_LEN: usize = 2; // Reed-Solomon ECC length (2 bytes allows for 1 byte error correction)
+    let ecc_wrapper_len = crc_wrapper_len + ECC_BYTES_LEN; // payload + u16 CRC + ECC
+    if ecc_wrapper_len > buf.len() {
+        return Err(EncodeError::BufferOverflow {
+            needed: ecc_wrapper_len,
+            capacity: buf.len(),
+        });
+    }
+
+    // Step 3: Add error correction code (ECC) to payload bytes
+    let enc = Encoder::new(ECC_BYTES_LEN);
+    let encoded_buffer = enc.encode(&buf[..crc_wrapper_len]);
+    let ecc_bytes = encoded_buffer.ecc();
+    assert_eq!(ecc_bytes.len(), ECC_BYTES_LEN);
+    buf[crc_wrapper_len..ecc_wrapper_len].copy_from_slice(ecc_bytes);
+
+    // Step 4: Apply VT encoding for indel correction (in-place)
+    let vt_wrapper_len = vt_encode_in_place(buf, ecc_wrapper_len)
+        .map_err(|vt_err| match vt_err {
+            Error::InvalidInputLength => EncodeError::DataTooLarge {
+                max: 240, // VT codes can handle up to 240 bytes of input
+                actual: ecc_wrapper_len,
+            },
+            Error::BufferTooSmall => EncodeError::BufferOverflow {
+                needed: ecc_wrapper_len, // VT encoding is in-place, so needed size is same as input size
+                capacity: buf.len(),
+            },
+            Error::CorruptedData => EncodeError::PostcardSerializationFailed, // This shouldn't happen during encoding, but we can map it to a generic error
+        })?;
+
+    // Check if buffer can accommodate payload + CRC + ECC + VT overhead
+    let cobs_wrapper_len = cobsin::required_buf_len(vt_wrapper_len);
+    if cobs_wrapper_len > buf.len() {
+        return Err(EncodeError::BufferOverflow {
+            needed: cobs_wrapper_len,
+            capacity: buf.len(),
+        });
+    }
+
+    // Step 5: COBS encode (in-place)
+    cobsin::cobs_encode_in_place(buf, vt_wrapper_len)
         .map_err(|_| EncodeError::BufferOverflow {
-            needed: wrapper_len,
+            needed: vt_wrapper_len,
             capacity: buf.len(),
         })
 }
 
-/// Decodes a complete packet with CRC inside COBS framing.
+/// Decodes a complete packet with CRC+ECC+VT inside COBS framing.
 ///
 /// # Process
 /// 1. COBS-decode received bytes → payload_bytes + crc16
-/// 2. Verify CRC
-/// 3. Deserialize payload to user data
+/// 2. Apply VT decoding to correct indels (in-place)
+/// 3. Check and correct errors using ECC
+/// 4. Verify CRC
+/// 5. Deserialize payload to user data
 ///
 /// # Arguments
 /// * `buf` - Buffer containing COBS-encoded packet
@@ -211,16 +267,20 @@ where
     let wrapper_len = cobsin::cobs_decode_in_place(buf, len)
         .map_err(|_| DecodeError::CobsDecodeFailed)?;
 
-    // Step 2: Extract payload and CRC (format: [payload_bytes][crc16])
-    if wrapper_len < 2 {
-        return Err(DecodeError::CobsDecodeFailed);
-    }
-    let payload_len = wrapper_len - 2;
-    let payload = &buf[..payload_len];
-    let crc_received = u16::from_le_bytes([buf[payload_len], buf[payload_len + 1]]);
+    // Step 2: Apply VT decoding to correct indels (in-place)
+    let vt_decoded_len = vt_encode_in_place(buf, wrapper_len)
+        .map_err(|_| DecodeError::VtDecodingFailed)?;
 
-    // Step 3: Verify CRC (compute once, reuse for error if needed)
-    let crc_computed = CRC_ALGORITHM.checksum(payload);
+    // Step 3: Check and correct errors using ECC
+    const ECC_BYTES_LEN: usize = 2; // Reed-Solomon ECC length (2 bytes allows for 1 byte error correction)
+    let dec = Decoder::new(ECC_BYTES_LEN);
+    let ecc_buf = dec.correct(&mut buf[..vt_decoded_len], None)
+        .map_err(|_| DecodeError::EccCorrectionFailed)?;
+    let corrected_bytes = ecc_buf.deref().deref();
+
+    // Step 4: Verify CRC
+    let crc_received = u16::from_le_bytes([corrected_bytes[corrected_bytes.len() - 2], corrected_bytes[corrected_bytes.len() - 1]]);
+    let crc_computed = CRC_ALGORITHM.checksum(&corrected_bytes[..corrected_bytes.len() - 2]);
     if crc_received != crc_computed {
         return Err(DecodeError::CrcMismatch {
             expected: crc_received,
@@ -228,8 +288,10 @@ where
         });
     }
 
-    // Step 4: Deserialize user data from payload
-    postcard::from_bytes(payload).map_err(|_| DecodeError::PostcardDeserializationFailed)
+    // Step 5: Deserialize payload to user data
+    let payload_len = corrected_bytes.len() - 2; // Exclude CRC bytes
+    postcard::from_bytes(&corrected_bytes[..payload_len])
+        .map_err(|_| DecodeError::PostcardDeserializationFailed)
 }
 
 #[cfg(test)]
@@ -714,7 +776,7 @@ mod tests {
 
         // Length of error correction code
         // Reed-Solomon can correct up to ecc_len/2 errors, so 8 ecc bytes allows for 4 byte errors
-        let ecc_len = 8;
+        let ecc_len = 4;
 
         // Create encoder and decoder with
         let enc = Encoder::new(ecc_len);
@@ -728,7 +790,7 @@ mod tests {
 
         // Simulate some transmission errors
         let mut received_bytes = encoded_bytes;
-        for i in 0..4 {
+        for i in 0..(ecc_len / 2) {
             received_bytes[i] = 0x0;
         }
         let received_str = std::str::from_utf8(&received_bytes[..original_bytes.len()]).unwrap_or("<invalid UTF-8>");

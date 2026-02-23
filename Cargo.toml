@@ -12,8 +12,9 @@ categories = ["encoding", "no-std::no-alloc", "embedded"]
 readme = "README.md"
 
 [dependencies]
-serde = { version = "1.0", default-features = false, features = ["derive"] }
+cobsin = "1.0"
 crc = "3.4"
 postcard = { version = "1.1", default-features = false }
-cobsin = "1.0"
 reed-solomon = "0.2"
+serde = { version = "1.0", default-features = false, features = ["derive"] }
+vt-codes = { git = "https://github.com/darkcodi/vt-codes", tag = "v1.0.0" }
